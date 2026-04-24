@@ -29,7 +29,7 @@ import {
 } from "@/contexts/AlarmContext";
 import { useColors } from "@/hooks/useColors";
 import { formatDistance, formatEta, haversineMeters } from "@/lib/distance";
-import { searchPlaces, type Place } from "@/lib/geocoding";
+import { findNearestTransitStop, searchPlaces, type Place } from "@/lib/geocoding";
 
 const MODE_ICON: Record<TransportMode, React.ComponentProps<typeof MaterialCommunityIcons>["name"]> = {
   walk: "walk",
@@ -85,6 +85,10 @@ export default function HomeScreen() {
   const [mode, setMode] = useState<TransportMode>(preferences.defaultMode);
   const mapRef = useRef<MapView>(null);
 
+  // Nearest transit stop state
+  const [nearestStop, setNearestStop] = useState<{ name: string; coords: { latitude: number; longitude: number }; walkMinutes: number } | null>(null);
+  const [nearestStopLoading, setNearestStopLoading] = useState(false);
+
   // Search debounce.
   useEffect(() => {
     const q = query.trim();
@@ -118,6 +122,31 @@ export default function HomeScreen() {
   useEffect(() => {
     setMode(preferences.defaultMode);
   }, [preferences.defaultMode]);
+
+  // Find nearest transit stop when a transit mode is selected
+  useEffect(() => {
+    const isTransit = mode === "bus" || mode === "subway" || mode === "train";
+    if (!isTransit || !currentLocation) {
+      setNearestStop(null);
+      setNearestStopLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setNearestStop(null);
+    setNearestStopLoading(true);
+    findNearestTransitStop(currentLocation, mode as "bus" | "subway" | "train").then((stop) => {
+      if (cancelled) return;
+      if (stop) {
+        const distM = haversineMeters(currentLocation, stop.coords);
+        const walkMinutes = Math.max(1, Math.round(distM / 84)); // ~1.4 m/s walking
+        setNearestStop({ ...stop, walkMinutes });
+      } else {
+        setNearestStop(null);
+      }
+      setNearestStopLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [mode, currentLocation?.latitude, currentLocation?.longitude]);
 
   const previewRadiusMeters = useMemo(
     () => radiusMinutesToMeters(radiusMinutes, null, mode),
@@ -823,6 +852,119 @@ export default function HomeScreen() {
               })}
             </View>
 
+            {/* Nearest transit stop card — shown when a transit mode is active */}
+            {(mode === "bus" || mode === "subway" || mode === "train") ? (
+              nearestStopLoading ? (
+                <View
+                  style={[
+                    styles.nearestStopCard,
+                    { borderColor: colors.border },
+                  ]}
+                >
+                  <ActivityIndicator size="small" color={colors.mutedForeground} />
+                  <Text
+                    style={[
+                      styles.nearestStopText,
+                      { color: colors.mutedForeground },
+                    ]}
+                  >
+                    Finding nearest {mode === "bus" ? "bus stop" : "station"}…
+                  </Text>
+                </View>
+              ) : nearestStop ? (
+                <Pressable
+                  onPress={() => {
+                    const { latitude, longitude } = nearestStop.coords;
+                    const url =
+                      Platform.OS === "ios"
+                        ? `http://maps.apple.com/?daddr=${latitude},${longitude}&dirflg=w`
+                        : `https://www.google.com/maps/dir/?api=1&destination=${latitude},${longitude}&travelmode=walking`;
+                    Linking.openURL(url).catch(() => {});
+                  }}
+                  style={({ pressed }) => [
+                    styles.nearestStopCard,
+                    {
+                      borderColor: colors.primary,
+                      backgroundColor: "rgba(167,139,250,0.08)",
+                      opacity: pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.tripIcon,
+                      { backgroundColor: "rgba(167,139,250,0.12)" },
+                    ]}
+                  >
+                    <Feather name="navigation" size={18} color={colors.primary} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={[
+                        styles.nearestStopLabel,
+                        { color: colors.mutedForeground },
+                      ]}
+                    >
+                      Nearest{" "}
+                      {mode === "bus"
+                        ? "bus stop"
+                        : mode === "subway"
+                          ? "subway station"
+                          : "train station"}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.nearestStopName,
+                        { color: colors.foreground },
+                      ]}
+                    >
+                      {nearestStop.name}
+                    </Text>
+                  </View>
+                  <View style={{ alignItems: "flex-end" }}>
+                    <Text
+                      style={[
+                        styles.nearestStopWalk,
+                        { color: colors.primary },
+                      ]}
+                    >
+                      {nearestStop.walkMinutes} min walk
+                    </Text>
+                    <Text
+                      style={[
+                        styles.nearestStopHint,
+                        { color: colors.mutedForeground },
+                      ]}
+                    >
+                      Tap for directions
+                    </Text>
+                  </View>
+                </Pressable>
+              ) : currentLocation ? (
+                <View
+                  style={[
+                    styles.nearestStopCard,
+                    { borderColor: colors.border },
+                  ]}
+                >
+                  <Feather
+                    name="alert-circle"
+                    size={14}
+                    color={colors.mutedForeground}
+                  />
+                  <Text
+                    style={[
+                      styles.nearestStopText,
+                      { color: colors.mutedForeground },
+                    ]}
+                  >
+                    No {mode === "bus" ? "bus stops" : "stations"} found nearby
+                  </Text>
+                </View>
+              ) : null
+            ) : null}
+
             <Pressable
               onPress={() => {
                 const { latitude, longitude } = selected.coords;
@@ -1338,5 +1480,38 @@ const styles = StyleSheet.create({
   permBtnText: {
     fontFamily: "Inter_600SemiBold",
     fontSize: 13,
+  },
+  nearestStopCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    padding: 12,
+    marginTop: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  nearestStopLabel: {
+    fontFamily: "Inter_500Medium",
+    fontSize: 10,
+    textTransform: "uppercase",
+    letterSpacing: 1,
+  },
+  nearestStopName: {
+    fontFamily: "Inter_700Bold",
+    fontSize: 15,
+    marginTop: 2,
+  },
+  nearestStopText: {
+    fontFamily: "Inter_500Medium",
+    fontSize: 13,
+  },
+  nearestStopWalk: {
+    fontFamily: "Inter_700Bold",
+    fontSize: 14,
+  },
+  nearestStopHint: {
+    fontFamily: "Inter_400Regular",
+    fontSize: 11,
+    marginTop: 2,
   },
 });
